@@ -1262,6 +1262,9 @@ html{scroll-behavior:smooth} body{line-height:1.45}
         <button class="nav-btn" data-p="historique" onclick="go('historique',this)">
           <span class="nav-ico">📨</span> SMS envoyés
         </button>
+        <button class="nav-btn" data-p="historique-tests" onclick="go('historique-tests',this)">
+          <span class="nav-ico">🧪</span> Simulations SMS
+        </button>
       </div>
 
       <div class="nav-group">
@@ -1414,6 +1417,32 @@ html{scroll-behavior:smooth} body{line-height:1.45}
         </div>
       </div>
 
+      <!-- ---- HISTORIQUE DES SIMULATIONS SMS ---- -->
+      <div id="page-historique-tests" class="page">
+        <div class="ph">
+          <div>
+            <div class="ph-title">Simulations SMS</div>
+            <div class="ph-sub">Historique des tests — aucun SMS réellement envoyé</div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Réservation</th>
+                  <th>Type</th>
+                  <th>Destinataire</th>
+                  <th>Statut</th>
+                </tr>
+              </thead>
+              <tbody id="sms-test-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
       <!-- ---- LOGEMENTS ---- -->
       <div id="page-logements" class="page">
         <div class="ph">
@@ -1526,7 +1555,7 @@ html{scroll-behavior:smooth} body{line-height:1.45}
       <div class="fg"><label>Voyageur</label><input type="text" id="m-voy" class="fi"></div>
       <div class="fg"><label>Société</label><select id="m-soc" class="fs"></select></div>
       <div class="fg"><label>Arrivée *</label><input type="date" id="m-cin" class="fi"></div>
-      <div class="fg"><label>Heure arrivée</label><input type="time" id="m-cinh" class="fi" value="15:00"></div>
+      <div class="fg"><label>Heure arrivée</label><input type="time" id="m-cinh" class="fi" value="16:00"></div>
       <div class="fg"><label>Départ *</label><input type="date" id="m-cout" class="fi"></div>
       <div class="fg"><label>Heure départ</label><input type="time" id="m-couth" class="fi" value="11:00"></div>
     </div>
@@ -1593,7 +1622,8 @@ html{scroll-behavior:smooth} body{line-height:1.45}
     <div id="sms-preview"></div>
     <div class="modal-foot">
       <button class="btn btn-g" onclick="closeOverlay('ov-sms')">Fermer</button>
-      <button class="btn btn-iphone" id="sms-send-btn" onclick="doSendSMS()">📤 Envoyer</button>
+      <button class="btn btn-g" id="sms-test-btn" onclick="doSendSMS('test')">🧪 Simuler (aucun SMS)</button>
+      <button class="btn btn-iphone" id="sms-send-btn" onclick="doSendSMS('real')">📤 Envoi réel</button>
     </div>
   </div>
 </div>
@@ -1670,6 +1700,8 @@ let S = {   // état global
   logements:    [],
   reservations: [],
   smsList:      [],
+  smsTestList:  [],
+  smsTestLoadError: false,
   settings:     { templateCheckin: DEF_TPL.checkin, templateCheckout: DEF_TPL.checkout }
 };
 
@@ -1847,23 +1879,46 @@ async function boot(user) {
 // ============================================================
 // SUPABASE DATA LAYER
 // ============================================================
-async function loadFromSupabase() {
+async function loadFromSupabase({ strict = false } = {}) {
   if (!USE_SUPABASE) return;
   const uid = S.user.id;
 
-  const [socR, logR, resR, smsR, setR, subR] = await Promise.all([
+  const [socR, logR, resR, smsR, smsTestR, setR, subR] = await Promise.all([
     supabase_client.from('societes').select('*').eq('user_id', uid).order('created_at'),
     supabase_client.from('logements').select('*').eq('user_id', uid).order('created_at'),
     supabase_client.from('reservations').select('*').eq('user_id', uid).order('checkin'),
     supabase_client.from('sms_logs').select('*').eq('user_id', uid).order('sent_at', { ascending: false }),
+    supabase_client.from('sms_test_logs').select('id,reservation_id,type,recipient_label,status,created_at').eq('user_id', uid).order('created_at', { ascending: false }),
     supabase_client.from('settings').select('*').eq('user_id', uid).single(),
     supabase_client.from('subscriptions').select('*').eq('user_id', uid).maybeSingle()
   ]);
+
+
+  if (strict && (resR.error || smsR.error)) {
+    throw new Error(
+      'Rechargement incomplet après envoi SMS : ' +
+      [resR.error?.message, smsR.error?.message].filter(Boolean).join(' ; ')
+    );
+  }
 
   S.societes     = (socR.data || []).map(s => ({ id: s.id, nom: s.nom, contact: s.contact, tel: s.tel, tarif: s.tarif }));
   S.logements    = (logR.data || []).map(l => ({ id: l.id, nom: l.nom, adresse: l.adresse, code: l.code, societeId: l.societe_id, icalAirbnb: l.ical_airbnb, icalBooking: l.ical_booking, lastSync: l.last_sync, archived: l.archived || false }));
   S.reservations = (resR.data || []).map(r => ({ id: r.id, logIdx: r.logement_id, logId: r.logement_id, socIdx: r.societe_id, socId: r.societe_id, platform: r.platform, voyageur: r.voyageur, checkin: r.checkin, checkinH: r.checkin_h, checkout: r.checkout, checkoutH: r.checkout_h, statusIn: r.status_checkin, statusOut: r.status_checkout, uid: r.uid_ical, source: r.source }));
   S.smsList      = (smsR.data || []).map(s => ({ date: new Date(s.sent_at).toLocaleString('fr-FR'), societe: s.societe_nom || '—', logement: s.logement_nom || '—', type: s.type === 'checkin' ? 'Entrée' : 'Sortie', message: s.message || '' }));
+  if (smsTestR.error) {
+    S.smsTestLoadError = true;
+    console.error('Chargement de l’historique des simulations impossible :', smsTestR.error);
+  } else {
+    S.smsTestLoadError = false;
+    S.smsTestList = (smsTestR.data || []).map(s => ({
+      id: s.id,
+      reservationId: s.reservation_id,
+      date: new Date(s.created_at).toLocaleString('fr-FR'),
+      type: s.type === 'checkin' ? 'Entrée' : 'Sortie',
+      destinataire: s.recipient_label || '—',
+      statut: s.status
+    }));
+  }
   S.subscription = subR?.data ? {
     plan: subR.data.plan, status: subR.data.status,
     logementLimit: subR.data.logement_limit,
@@ -1972,7 +2027,7 @@ window.go = function(page, el) {
 
   closeDrawer();
 
-  const r = { dashboard: renderDashboard, reservations: renderResas, archives: renderArchives, logements: renderLogements, societes: renderSocs, historique: renderSmsHist, rapports: renderRapports, 'sms-auto': renderSmsAuto, settings: renderSettings };
+  const r = { dashboard: renderDashboard, reservations: renderResas, archives: renderArchives, logements: renderLogements, societes: renderSocs, historique: renderSmsHist, 'historique-tests': renderSmsTestHist, rapports: renderRapports, 'sms-auto': renderSmsAuto, settings: renderSettings };
   if (r[page]) r[page]();
 };
 
@@ -2365,7 +2420,7 @@ function renderArchives() {
 function buildSMS(tmpl, r, log, type) {
   if (!tmpl) return 'Modèle non configuré';
   const date  = type==='checkin' ? r.checkin  : r.checkout;
-  const heure = type==='checkin' ? r.checkinH : r.checkoutH;
+  const heure = (type==='checkin' ? r.checkinH : r.checkoutH) || (type==='checkin' ? '16:00' : '11:00');
   const soc   = getSoc(r.socIdx) || getSoc(r.socId);
   return tmpl
     .replace(/{logement}/g,  log?.nom      || '')
@@ -2402,19 +2457,29 @@ window.prepareSMS = function(idx, type) {
   openOverlay('ov-sms');
 };
 
-window.doSendSMS = async function() {
+window.doSendSMS = async function(mode = 'real') {
   if (!_pendingSMS) return;
+
   const { idx, type } = _pendingSMS;
   const r = S.reservations[idx];
-  if (!r?.id) { toast('Réservation introuvable', 'error'); return; }
-  if (!USE_SUPABASE) { toast('Envoi SMS indisponible en mode hors-ligne', 'error'); return; }
 
-  const btn = document.getElementById('sms-send-btn');
-  if (btn) { btn.disabled = true; btn.textContent = 'Envoi en cours…'; }
+  if (!r?.id) { toast('Réservation introuvable', 'error'); return; }
+  if (!USE_SUPABASE) { toast('Fonction SMS indisponible en mode hors-ligne', 'error'); return; }
+  if (mode !== 'test' && mode !== 'real') return;
+
+  const testBtn = document.getElementById('sms-test-btn');
+  const realBtn = document.getElementById('sms-send-btn');
+
+  [testBtn, realBtn].forEach(btn => { if (btn) btn.disabled = true; });
+  if (mode === 'test' && testBtn) testBtn.textContent = 'Simulation en cours…';
+  if (mode === 'real' && realBtn) realBtn.textContent = 'Envoi en cours…';
 
   try {
     const { data: { session } } = await supabase_client.auth.getSession();
-    const res = await fetch(`${SUPABASE_URL}/functions/v1/send-sms`, {
+    if (!session?.access_token) throw new Error('Session expirée. Reconnectez-vous.');
+
+    const endpoint = mode === 'test' ? 'send-sms-test' : 'send-sms';
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/${endpoint}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2422,20 +2487,78 @@ window.doSendSMS = async function() {
       },
       body: JSON.stringify({ reservation_id: r.id, type }),
     });
+
     const result = await res.json();
     if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
 
-    if (type === 'checkin')  r.statusIn  = 'sent';
-    if (type === 'checkout') r.statusOut = 'sent';
+    if (mode === 'test') {
+      if (result.mode !== 'SMS_TEST' || result.status !== 'simulated') {
+        throw new Error('Réponse de simulation inattendue. Aucune confirmation affichée.');
+      }
 
-    await loadFromSupabase(); // recharge sms_logs + statuts depuis Supabase
-    save(); closeOverlay('ov-sms');
-    toast('SMS envoyé ✓', 'success');
-    renderAll();
+      closeOverlay('ov-sms');
+      toast('Simulation réussie — aucun SMS envoyé. Simulation enregistrée dans l’historique.', 'success');
+
+      // Actualisation indépendante de l'historique des simulations
+      try {
+        const { data: historyRows, error: historyError } = await supabase_client
+          .from('sms_test_logs')
+          .select('id,reservation_id,type,recipient_label,status,created_at')
+          .eq('user_id', S.user.id)
+          .order('created_at', { ascending: false });
+
+        if (historyError) throw historyError;
+
+        S.smsTestLoadError = false;
+
+        S.smsTestList = (historyRows || []).map(s => ({
+          id: s.id,
+          reservationId: s.reservation_id,
+          date: new Date(s.created_at).toLocaleString('fr-FR'),
+          type: s.type === 'checkin' ? 'Entrée' : 'Sortie',
+          destinataire: s.recipient_label || '—',
+          statut: s.status
+        }));
+
+        renderSmsTestHist();
+      } catch (refreshError) {
+        console.error('Actualisation de l’historique impossible :', refreshError);
+        toast('Simulation enregistrée, mais actualisation de l’historique impossible.', 'error');
+      }
+
+      return;
+    }
+
+    closeOverlay('ov-sms');
+
+    try {
+      await loadFromSupabase({ strict: true });
+      save();
+      renderAll();
+    } catch (refreshError) {
+      console.error('SMS accepté par Twilio, mais actualisation impossible :', refreshError);
+      toast('SMS accepté par Twilio, mais actualisation de CleanSync impossible. Vérifiez les données avant tout nouvel envoi.', 'error');
+      return;
+    }
+
+    if (result.warning) {
+      console.warn('Avertissement du backend SMS :', result.warning);
+      toast(`SMS accepté par Twilio, mais : ${result.warning}`, 'error');
+    } else {
+      toast('SMS accepté par Twilio ✓', 'success');
+    }
+
   } catch (e) {
-    toast(`Échec de l'envoi : ${e.message}`, 'error');
+    toast(`Échec de l'opération : ${e.message}`, 'error');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Envoyer'; }
+    if (testBtn) {
+      testBtn.disabled = false;
+      testBtn.textContent = '🧪 Simuler (aucun SMS)';
+    }
+    if (realBtn) {
+      realBtn.disabled = false;
+      realBtn.textContent = '📤 Envoi réel';
+    }
   }
 };
 
@@ -2509,6 +2632,41 @@ function renderSmsHist() {
 }
 
 // ============================================================
+
+function renderSmsTestHist() {
+  const tb = document.getElementById('sms-test-tbody');
+  if (!tb) return;
+
+  const simulations = Array.isArray(S.smsTestList) ? S.smsTestList : [];
+
+  if (S.smsTestLoadError) {
+    tb.innerHTML = '<tr><td class="empty-td" colspan="5">Historique des simulations indisponible. Réessayez ultérieurement.</td></tr>';
+    return;
+  }
+  if (!simulations.length) {
+    tb.innerHTML = '<tr><td class="empty-td" colspan="5">Aucune simulation enregistrée</td></tr>';
+    return;
+  }
+
+  tb.innerHTML = simulations.map(s => {
+    const resa = S.reservations.find(r => r.id === s.reservationId);
+    const reservationLabel = resa
+      ? `${resa.voyageur || 'Voyageur'}${resa.checkin ? ' — ' + fmtD(resa.checkin) : ''}`
+      : 'Réservation associée';
+
+    const type = s.type === 'Entrée' ? 'Entrée' : 'Sortie';
+
+    return `
+      <tr>
+        <td style="font-size:12px;color:var(--fog)">${esc(s.date)}</td>
+        <td>${esc(reservationLabel)}</td>
+        <td><span class="tag ${type === 'Entrée' ? 'tag-gold' : 'tag-jade'}">${type}</span></td>
+        <td>${esc(s.destinataire)}</td>
+        <td><span class="tag tag-jade">Simulé</span></td>
+      </tr>`;
+  }).join('');
+}
+
 // RAPPORTS (Premium)
 // ============================================================
 function renderRapports() {
@@ -2777,6 +2935,7 @@ function renderAll() {
   renderSocs();
   renderLogements();
   renderSmsHist();
+  renderSmsTestHist();
 }
 
 // ============================================================
