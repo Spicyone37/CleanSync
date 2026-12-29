@@ -909,7 +909,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
         status = 'partial';
         errors.push('Synchronisation effectuée, mais la date de dernière synchronisation n’a pas pu être enregistrée.');
       }
-    } else if (successfulFeeds > 0) {
+    } else if (
+      successfulFeeds > 0 ||
+      counts.imported + counts.updated + counts.unchanged + counts.cancelled > 0
+    ) {
       status = 'partial';
     } else {
       status = 'failed';
