@@ -42,6 +42,7 @@ type ICalEvent = {
 type ParseResult = {
   events: ICalEvent[];
   warnings: string[];
+  skipped: number;
 };
 
 type SyncCounts = {
@@ -49,6 +50,7 @@ type SyncCounts = {
   updated: number;
   unchanged: number;
   skipped: number;
+  failed: number;
   cancelled: number;
 };
 
@@ -171,7 +173,10 @@ function isAllowedFeedHost(hostname: string, platform: Platform): boolean {
 
   // Airbnb : seuls les domaines Airbnb et leurs sous-domaines sont admis.
   if (platform === 'Airbnb') {
-    return host === 'airbnb.com' || host.endsWith('.airbnb.com');
+    return (
+      host === 'airbnb.com' ||
+      host.endsWith('.airbnb.com')
+    );
   }
 
   // Booking : seuls booking.com et ses sous-domaines sont admis.
@@ -416,16 +421,57 @@ function parseIcal(text: string): ParseResult {
   const lines = unfoldIcalLines(text);
   const events: ICalEvent[] = [];
   const warnings: string[] = [];
+  let skipped = 0;
 
+  const calendarStarts: number[] = [];
+  const calendarEnds: number[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim().toUpperCase();
+    if (line === 'BEGIN:VCALENDAR') calendarStarts.push(i);
+    if (line === 'END:VCALENDAR') calendarEnds.push(i);
+  }
+
+  if (
+    calendarStarts.length !== 1 ||
+    calendarEnds.length !== 1 ||
+    calendarStarts[0] >= calendarEnds[0]
+  ) {
+    throw new Error(
+      'Flux iCal refusé : structure VCALENDAR absente, multiple ou incomplète.',
+    );
+  }
+
+  const calendarStart = calendarStarts[0];
+  const calendarEnd = calendarEnds[0];
+
+  for (let i = 0; i < lines.length; i++) {
+    if (
+      (i < calendarStart || i > calendarEnd) &&
+      lines[i].trim() !== ''
+    ) {
+      throw new Error(
+        'Flux iCal refusé : contenu inattendu hors de VCALENDAR.',
+      );
+    }
+  }
+
+  const rawEvents: Map<string, string>[] = [];
   let insideEvent = false;
   let properties: Map<string, string> | null = null;
 
-  for (const line of lines) {
-    const upper = line.trim().toUpperCase();
+  for (let i = calendarStart + 1; i < calendarEnd; i++) {
+    const upper = lines[i].trim().toUpperCase();
 
     if (upper === 'BEGIN:VEVENT') {
       if (insideEvent) {
-        warnings.push('Événement iCal imbriqué ou mal formé ignoré.');
+        throw new Error('Flux iCal refusé : événement imbriqué.');
+      }
+
+      if (rawEvents.length >= MAX_EVENTS_PER_FEED) {
+        throw new Error(
+          `Flux iCal refusé : plus de ${MAX_EVENTS_PER_FEED} événements.`,
+        );
       }
 
       insideEvent = true;
@@ -435,82 +481,102 @@ function parseIcal(text: string): ParseResult {
 
     if (upper === 'END:VEVENT') {
       if (!insideEvent || !properties) {
-        warnings.push('Fin d’événement iCal inattendue.');
-        continue;
+        throw new Error('Flux iCal refusé : fin d’événement inattendue.');
       }
 
-      const uid = properties.get('UID')?.trim() || '';
-      const summary = unescapeIcalText(properties.get('SUMMARY') || '');
-      const startRaw = properties.get('DTSTART') || '';
-      const endRaw = properties.get('DTEND') || '';
-      const status = (properties.get('STATUS') || '').trim().toUpperCase();
-
-      if (!uid) {
-        warnings.push('Événement ignoré : UID absent.');
-      } else if (properties.has('RRULE')) {
-        warnings.push(
-          `Événement ${uid.slice(0, 80)} ignoré : récurrence RRULE non prise en charge.`,
-        );
-      } else if (properties.has('RECURRENCE-ID')) {
-        warnings.push(
-          `Événement ${uid.slice(0, 80)} ignoré : occurrence modifiée d’une récurrence non prise en charge.`,
-        );
-      } else {
-        const start = parseIcalDate(startRaw);
-        const end = parseIcalDate(endRaw);
-
-        if (!start || !end) {
-          warnings.push(
-            `Événement ${uid.slice(0, 80)} ignoré : date de début ou de fin invalide.`,
-          );
-        } else if (end <= start) {
-          warnings.push(
-            `Événement ${uid.slice(0, 80)} ignoré : la date de départ doit être postérieure à l’arrivée.`,
-          );
-        } else {
-          events.push({
-            uid,
-            summary,
-            start,
-            end,
-            cancelled: status === 'CANCELLED',
-          });
-        }
-      }
-
+      rawEvents.push(properties);
       insideEvent = false;
       properties = null;
-
-      if (events.length > MAX_EVENTS_PER_FEED) {
-        throw new Error(
-          `Flux iCal refusé : plus de ${MAX_EVENTS_PER_FEED} événements.`,
-        );
-      }
-
       continue;
     }
 
     if (!insideEvent || !properties) continue;
 
-    const property = splitPropertyLine(line);
+    const property = splitPropertyLine(lines[i]);
     if (!property) continue;
 
-    // Plusieurs propriétés de même nom peuvent exister. Pour les champs
-    // métier utilisés ici, la dernière occurrence est retenue.
     properties.set(property.name, property.value);
   }
 
   if (insideEvent) {
-    warnings.push('Événement iCal incomplet en fin de flux.');
+    throw new Error(
+      'Flux iCal refusé : événement incomplet en fin de calendrier.',
+    );
   }
 
-  if (!/BEGIN:VCALENDAR/i.test(text) || !/END:VCALENDAR/i.test(text)) {
-    warnings.push('Structure VCALENDAR absente ou incomplète.');
+  const eventsByUid = new Map<string, Map<string, string>[]>();
+
+  for (const eventProperties of rawEvents) {
+    const uid = eventProperties.get('UID')?.trim() || '';
+
+    if (!uid) {
+      skipped++;
+      warnings.push('Événement ignoré : UID absent.');
+      continue;
+    }
+
+    const group = eventsByUid.get(uid) || [];
+    group.push(eventProperties);
+    eventsByUid.set(uid, group);
   }
 
-  return { events, warnings };
+  for (const [uid, group] of eventsByUid) {
+    const hasRecurrence = group.some(
+      (eventProperties) =>
+        eventProperties.has('RRULE') ||
+        eventProperties.has('RECURRENCE-ID'),
+    );
+
+    if (hasRecurrence) {
+      skipped += group.length;
+      warnings.push(
+        `Série ${uid.slice(0, 80)} ignorée : récurrence non prise en charge.`,
+      );
+      continue;
+    }
+
+    if (group.length > 1) {
+      throw new Error(
+        `Flux iCal refusé : UID dupliqué (${uid.slice(0, 80)}).`,
+      );
+    }
+
+    const eventProperties = group[0];
+    const summary = unescapeIcalText(
+      eventProperties.get('SUMMARY') || '',
+    );
+    const startRaw = eventProperties.get('DTSTART') || '';
+    const endRaw = eventProperties.get('DTEND') || '';
+    const status = (
+      eventProperties.get('STATUS') || ''
+    ).trim().toUpperCase();
+
+    const start = parseIcalDate(startRaw);
+    const end = parseIcalDate(endRaw);
+
+    if (!start || !end) {
+      skipped++;
+      warnings.push(
+        `Événement ${uid.slice(0, 80)} ignoré : date de début ou de fin invalide.`,
+      );
+    } else if (end <= start) {
+      skipped++;
+      warnings.push(
+        `Événement ${uid.slice(0, 80)} ignoré : la date de départ doit être postérieure à l’arrivée.`,
+      );
+    } else {
+      events.push({
+        uid,
+        summary,
+        start,
+        end,
+        cancelled: status === 'CANCELLED',
+      });
+    }
+  }
+
+  return { events, warnings, skipped };
 }
-
 function isUniqueViolation(error: { code?: string } | null): boolean {
   return error?.code === '23505';
 }
@@ -519,6 +585,8 @@ function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return 'Erreur inconnue.';
 }
+
+class SkipEventError extends Error {}
 
 async function syncOneEvent(
   supabase: ReturnType<typeof createClient<any>>,
@@ -550,7 +618,7 @@ async function syncOneEvent(
   }
 
   if (manualMatch) {
-    throw new Error(
+    throw new SkipEventError(
       `Conflit avec une réservation non iCal (UID ${event.uid.slice(0, 80)}) : aucune modification effectuée.`,
     );
   }
@@ -799,6 +867,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       updated: 0,
       unchanged: 0,
       skipped: 0,
+      failed: 0,
       cancelled: 0,
     };
 
@@ -833,6 +902,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       try {
         const text = await fetchIcalText(rawUrl, platform);
         const parsed = parseIcal(text);
+        counts.skipped += parsed.skipped;
 
         feedWarnings.push(...parsed.warnings);
 
@@ -867,7 +937,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
             const message = `${platform} : ${errorMessage(error)}`;
             feedWarnings.push(message);
             errors.push(message);
-            counts.skipped++;
+            if (error instanceof SkipEventError) {
+              counts.skipped++;
+            } else {
+              counts.failed++;
+            }
           }
         }
 
@@ -879,6 +953,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       } catch (error) {
         const message = `${platform} : ${errorMessage(error)}`;
         errors.push(message);
+        counts.failed++;
 
         feedResults.push({
           platform,
@@ -911,7 +986,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       }
     } else if (
       successfulFeeds > 0 ||
-      counts.imported + counts.updated + counts.unchanged + counts.cancelled > 0
+      counts.imported + counts.updated + counts.unchanged + counts.cancelled + counts.skipped > 0
     ) {
       status = 'partial';
     } else {
@@ -925,6 +1000,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         updated: counts.updated,
         unchanged: counts.unchanged,
         skipped: counts.skipped,
+        failed: counts.failed,
         cancelled: counts.cancelled,
         errors,
         feeds: feedResults.map((feed) => ({

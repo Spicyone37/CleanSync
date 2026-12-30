@@ -1669,7 +1669,7 @@ html{scroll-behavior:smooth} body{line-height:1.45}
 // Remplacez ces valeurs par celles de votre projet Supabase :
 // Dashboard Supabase > Settings > API
 // ============================================================
-const SUPABASE_URL           = 'https://kwwfdhrlvbfdmkmxpwde.supabase.co';
+const SUPABASE_URL = 'https://kwwfdhrlvbfdmkmxpwde.supabase.co';
 const SUPABASE_ANON_KEY      = 'sb_publishable_OfteszLNcXEDesXqITBJ9w_c-yU8Las';
 
 // ============================================================
@@ -1879,7 +1879,7 @@ async function boot(user) {
 // ============================================================
 // SUPABASE DATA LAYER
 // ============================================================
-async function loadFromSupabase({ strict = false } = {}) {
+async function loadFromSupabase({ strict = false, strictIcal = false } = {}) {
   if (!USE_SUPABASE) return;
   const uid = S.user.id;
 
@@ -1894,6 +1894,14 @@ async function loadFromSupabase({ strict = false } = {}) {
   ]);
 
 
+  if (strictIcal && (socR.error || logR.error || resR.error)) {
+    throw new Error(
+      'Rechargement iCal incomplet : ' +
+      [socR.error?.message, logR.error?.message, resR.error?.message]
+        .filter(Boolean).join(' ; ')
+    );
+  }
+
   if (strict && (resR.error || smsR.error)) {
     throw new Error(
       'Rechargement incomplet après envoi SMS : ' +
@@ -1904,7 +1912,9 @@ async function loadFromSupabase({ strict = false } = {}) {
   S.societes     = (socR.data || []).map(s => ({ id: s.id, nom: s.nom, contact: s.contact, tel: s.tel, tarif: s.tarif }));
   S.logements    = (logR.data || []).map(l => ({ id: l.id, nom: l.nom, adresse: l.adresse, code: l.code, societeId: l.societe_id, icalAirbnb: l.ical_airbnb, icalBooking: l.ical_booking, lastSync: l.last_sync, archived: l.archived || false }));
   S.reservations = (resR.data || []).map(r => ({ id: r.id, logIdx: r.logement_id, logId: r.logement_id, socIdx: r.societe_id, socId: r.societe_id, platform: r.platform, voyageur: r.voyageur, checkin: r.checkin, checkinH: r.checkin_h, checkout: r.checkout, checkoutH: r.checkout_h, statusIn: r.status_checkin, statusOut: r.status_checkout, uid: r.uid_ical, source: r.source }));
-  S.smsList      = (smsR.data || []).map(s => ({ date: new Date(s.sent_at).toLocaleString('fr-FR'), societe: s.societe_nom || '—', logement: s.logement_nom || '—', type: s.type === 'checkin' ? 'Entrée' : 'Sortie', message: s.message || '' }));
+  if (!smsR.error) {
+    S.smsList = (smsR.data || []).map(s => ({ date: new Date(s.sent_at).toLocaleString('fr-FR'), societe: s.societe_nom || '—', logement: s.logement_nom || '—', type: s.type === 'checkin' ? 'Entrée' : 'Sortie', message: s.message || '' }));
+  }
   if (smsTestR.error) {
     S.smsTestLoadError = true;
     console.error('Chargement de l’historique des simulations impossible :', smsTestR.error);
@@ -1919,11 +1929,13 @@ async function loadFromSupabase({ strict = false } = {}) {
       statut: s.status
     }));
   }
-  S.subscription = subR?.data ? {
-    plan: subR.data.plan, status: subR.data.status,
-    logementLimit: subR.data.logement_limit,
-    currentPeriodEnd: subR.data.current_period_end
-  } : null;
+  if (!subR.error) {
+    S.subscription = subR?.data ? {
+      plan: subR.data.plan, status: subR.data.status,
+      logementLimit: subR.data.logement_limit,
+      currentPeriodEnd: subR.data.current_period_end
+    } : null;
+  }
 
   if (setR.data) {
     S.settings = { templateCheckin: setR.data.template_checkin || DEF_TPL.checkin, templateCheckout: setR.data.template_checkout || DEF_TPL.checkout };
@@ -2237,42 +2249,160 @@ function renderLogements() {
 // ============================================================
 // iCAL SYNC
 // ============================================================
+const syncingLogementIds = new Set();
+
 window.syncLogement = async function(idx) {
   const l = S.logements[idx];
-  if (!l.id) { toast('Enregistrez d\'abord ce logement avant de synchroniser', 'error'); return; }
-  if (!USE_SUPABASE) { toast('Synchronisation indisponible en mode hors-ligne', 'error'); return; }
 
+  if (!l || !l.id) {
+    toast('Logement introuvable ou non enregistré.', 'error');
+    return { status: 'failed' };
+  }
+
+  const logementId = l.id;
+
+  if (l.archived) {
+    toast('Ce logement est archivé : synchronisation ignorée.', 'info');
+    return { status: 'skipped', logementId };
+  }
+
+  if (!USE_SUPABASE) {
+    toast('Synchronisation indisponible en mode hors-ligne.', 'error');
+    return { status: 'failed', logementId };
+  }
+
+  if (syncingLogementIds.has(logementId)) {
+    toast('Synchronisation déjà en cours pour ce logement.', 'info');
+    return { status: 'skipped', logementId };
+  }
+
+  syncingLogementIds.add(logementId);
   toast('Synchronisation…', 'info');
+
   try {
-    const { data: { session } } = await supabase_client.auth.getSession();
+    const { data: { session }, error: sessionError } =
+      await supabase_client.auth.getSession();
+
+    if (sessionError) throw new Error(sessionError.message);
+
+    if (!session?.access_token) {
+      throw new Error('Session expirée. Reconnectez-vous.');
+    }
+
     const res = await fetch(`${SUPABASE_URL}/functions/v1/sync-ical`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${session.access_token}`,
       },
-      body: JSON.stringify({ logement_id: l.id }),
+      body: JSON.stringify({ logement_id: logementId }),
     });
-    const result = await res.json();
-    if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
 
-    if (result.errors?.length) {
-      result.errors.forEach(e => toast(`Erreur sync : ${e}`, 'error'));
+    let result;
+    try {
+      result = await res.json();
+    } catch {
+      throw new Error('Réponse illisible du serveur de synchronisation.');
     }
 
-    S.logements[idx].lastSync = new Date().toISOString();
-    await loadFromSupabase(); // recharge S.reservations/logements depuis Supabase pour récupérer les nouvelles lignes
-    save();
-    toast(`${result.imported || 0} réservation(s) importée(s)`, result.imported ? 'success' : 'info');
-    renderAll();
+    if (!res.ok) {
+      throw new Error(result?.error || `Erreur HTTP ${res.status}`);
+    }
+
+    const allowedStatuses = ['success', 'partial', 'failed', 'skipped'];
+
+    if (!allowedStatuses.includes(result?.status)) {
+      throw new Error('Statut de synchronisation absent ou inattendu.');
+    }
+
+    const imported = Number(result.imported || 0);
+    const updated = Number(result.updated || 0);
+    const unchanged = Number(result.unchanged || 0);
+
+    if (result.status === 'success' || result.status === 'partial') {
+      // Ne remplace l'état local que si les lectures critiques réussissent.
+      await loadFromSupabase({ strictIcal: true });
+      renderAll();
+    }
+
+    const details = Array.isArray(result.errors)
+      ? result.errors.filter(Boolean).join(' ; ')
+      : '';
+
+    const summary =
+      `${imported} importée(s), ` +
+      `${updated} mise(s) à jour, ` +
+      `${unchanged} inchangée(s), ` +
+      `${result.skipped || 0} ignorée(s), ` +
+      `${result.failed || 0} échec(s) technique(s), ` +
+      `${result.cancelled || 0} annulation(s) à vérifier`;
+
+    if (result.status === 'success') {
+      toast(`Synchronisation terminée : ${summary}.`, 'success');
+    } else if (result.status === 'partial') {
+      toast(
+        `Synchronisation partielle : ${summary}. ${details}`,
+        'error'
+      );
+    } else if (result.status === 'failed') {
+      toast(
+        `Synchronisation échouée : ${details}`,
+        'error'
+      );
+    } else {
+      toast(
+        details || 'Synchronisation ignorée : aucun flux exploitable.',
+        'info'
+      );
+    }
+
+    return { status: result.status, logementId };
   } catch (e) {
     toast(`Erreur de synchronisation : ${e.message}`, 'error');
+    return { status: 'failed', logementId, error: e.message };
+  } finally {
+    syncingLogementIds.delete(logementId);
   }
 };
 
 window.syncAll = async function() {
-  if (!S.logements.length) { toast('Ajoutez d\'abord un logement', 'error'); return; }
-  for (let i=0; i<S.logements.length; i++) await syncLogement(i);
+  const logementIds = S.logements
+    .filter(l => l?.id && !l.archived)
+    .map(l => l.id);
+
+  if (!logementIds.length) {
+    toast('Aucun logement actif à synchroniser.', 'info');
+    return;
+  }
+
+  let success = 0;
+  let partial = 0;
+  let failed = 0;
+  let skipped = 0;
+
+  for (const logementId of logementIds) {
+    // Rechercher à nouveau l'index : le tableau peut avoir été rechargé.
+    const idx = S.logements.findIndex(
+      l => l.id === logementId && !l.archived
+    );
+
+    if (idx === -1) {
+      skipped++;
+      continue;
+    }
+
+    const outcome = await window.syncLogement(idx);
+
+    if (outcome.status === 'success') success++;
+    else if (outcome.status === 'partial') partial++;
+    else if (outcome.status === 'failed') failed++;
+    else skipped++;
+  }
+
+  toast(
+    `Bilan : ${success} réussie(s), ${partial} partielle(s), ${failed} échouée(s), ${skipped} ignorée(s).`,
+    failed || partial ? 'error' : 'success'
+  );
 };
 
 // ============================================================
@@ -2292,9 +2422,15 @@ window.saveResa = async function() {
   if (checkin >= checkout) { toast('Le départ doit être après l\'arrivée', 'error'); return; }
 
   const socSel = document.getElementById('m-soc').value;
+  const selectedLog = getLog(logSel);
+  const selectedSoc = getSoc(socSel);
+  if (!selectedLog) {
+    toast('Logement sélectionné introuvable.', 'error');
+    return;
+  }
   const resa = {
-    logIdx: logSel, logId: S.logements[logSel]?.id || null,
-    socIdx: socSel, socId: S.societes[socSel]?.id || null,
+    logIdx: logSel, logId: selectedLog.id || null,
+    socIdx: socSel, socId: selectedSoc?.id || null,
     platform: document.getElementById('m-plt').value,
     voyageur: document.getElementById('m-voy').value.trim(),
     checkin, checkinH: document.getElementById('m-cinh').value,
